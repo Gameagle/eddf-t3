@@ -1,3 +1,13 @@
+[Changelog v1.0.0]
+:new: **New Features**
+*	CONF - new config file `eddft3.conf` added which has to sit next to the .dll file. See repository for example file. If the config is missing the plugin stops its work as no defaults are set (on purpose)
+*	GEN - added RGB checks to catch illegal values (negative or > 255)
+
+:gear: **Changed Features / Behaviour**
+*	GEN - added guards to the logging
+*	GEN - removed unused distance checks
+*	CONF - removed hardcoded values for southern runway hint
+
 [Changelog v0.2.2]
 :gear: **Changed Features / Behaviour**
 *	GEN - added `STR` as a southern rwy operator
