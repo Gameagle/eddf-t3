@@ -33,7 +33,21 @@ void eddft3::Logger::initialize()
 
 	// create thread
 	running = true;
-	worker = std::thread(workerThread);
+	try
+	{
+		worker = std::thread(workerThread);
+	}
+	catch (...) // thread could not be created: do not stay in "running" state without a consumer
+	{
+		running = false;
+		if (consoleOut)
+		{
+			fclose(consoleOut);
+			consoleOut = nullptr;
+		}
+		FreeConsole();
+		return;
+	}
 
 	log("Logger initialized successfully.");
 }
@@ -70,23 +84,31 @@ void eddft3::Logger::log(const std::string& message)
 
 void eddft3::Logger::workerThread()
 {
-	while (running)
+	// an exception leaving a std::thread function terminates the whole process (= EuroScope)
+	try
 	{
-		std::string msg;
-
-		// wait if queue is not empty or if worker is not running
+		while (running)
 		{
-			std::unique_lock<std::mutex> lock(mutex);
-			cv.wait(lock, [] { return !queue.empty() || !running; });
+			std::string msg;
 
-			if (!running && queue.empty())
-				break;
+			// wait if queue is not empty or if worker is not running
+			{
+				std::unique_lock<std::mutex> lock(mutex);
+				cv.wait(lock, [] { return !queue.empty() || !running; });
 
-			msg = queue.front();
-			queue.pop();
+				if (!running && queue.empty())
+					break;
+
+				msg = queue.front();
+				queue.pop();
+			}
+
+			// send the msg
+			std::cout << msg << std::endl;
 		}
-
-		// send the msg
-		std::cout << msg << std::endl;
+	}
+	catch (...)
+	{
+		// stop logging; running stays untouched so shutdown() can still join this thread
 	}
 }

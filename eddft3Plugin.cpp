@@ -2,9 +2,13 @@
 #include "eddft3Plugin.h"
 
 #include <regex>
+#include <algorithm>
+#include <cctype>
 #include <ranges>
 #include <charconv>
 #include <format>
+#include <fstream>
+#include <filesystem>
 
 eddft3::eddft3Plugin::eddft3Plugin() : EuroScopePlugIn::CPlugIn(EuroScopePlugIn::COMPATIBILITY_CODE,
 	eddft3::pluginName.c_str(),
@@ -20,6 +24,15 @@ eddft3::eddft3Plugin::eddft3Plugin() : EuroScopePlugIn::CPlugIn(EuroScopePlugIn:
 	colorOk = getColorFromSettings("ok");
 	colorWarn = getColorFromSettings("warn");
 	colorCaution = getColorFromSettings("caution");
+
+	try
+	{
+		this->loadConfig();
+	}
+	catch (const std::exception& e)
+	{
+		DisplayUserMessage("Message", "eddft3", (std::string("Error while loading config: ") + e.what()).c_str(), true, true, true, false, false);
+	}
 }
 
 eddft3::eddft3Plugin::~eddft3Plugin()
@@ -143,6 +156,172 @@ bool eddft3::eddft3Plugin::isSouthApp(const std::string_view& last)
 	return false; // default - fallback
 }
 
+namespace // anonymous - private helper for loadConfig()
+{
+	// dll path has to be determined to be able to use a relative path for eddft3.conf
+
+	std::filesystem::path getPluginDir()
+	{
+		// returns an empty path if the dll location cannot be determined - callers must treat that as an error
+		// (an empty path would otherwise resolve relative to EuroScope's working directory)
+		HMODULE hModule = nullptr;
+
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(&getPluginDir), &hModule))
+		{
+			return {};
+		}
+
+		// wide API + growing buffer: handles non-ANSI characters and paths longer than MAX_PATH
+		std::wstring path(MAX_PATH, L'\0');
+
+		for (int attempt = 0; attempt < 8; ++attempt)
+		{
+			DWORD length = GetModuleFileNameW(hModule, path.data(), static_cast<DWORD>(path.size()));
+
+			if (length == 0) return {};
+
+			if (length < path.size())
+			{
+				path.resize(length);
+				return std::filesystem::path(path).parent_path();
+			}
+
+			path.resize(path.size() * 2); // truncated -> retry with a bigger buffer
+		}
+
+		return {};
+	}
+
+	// path -> printable string; never throws (non-representable characters would throw in path::string())
+	std::string pathToDisplay(const std::filesystem::path& p)
+	{
+		try
+		{
+			return p.string();
+		}
+		catch (...)
+		{
+			return "<path with unsupported characters>";
+		}
+	}
+}
+
+void eddft3::eddft3Plugin::loadConfig()
+{
+	// there are deliberately no default values: without a complete config the hints stay disabled (configValid == false)
+	this->configValid = false;
+	this->southOps.clear();
+	this->acftAllRwys.clear();
+
+	auto report = [this](const std::string& msg)
+		{
+			eddft3::Logger::log("[config] " + msg);
+			DisplayUserMessage("Message", "eddft3", msg.c_str(), true, true, true, false, false);
+		};
+
+	const std::filesystem::path pluginDir = getPluginDir();
+
+	if (pluginDir.empty())
+	{
+		report("Could not determine the plugin location, eddft3.conf not loaded. Hints are disabled.");
+		return;
+	}
+
+	const std::filesystem::path configPath = pluginDir / "eddft3.conf";
+	std::ifstream config(configPath);
+
+	if (!config.is_open())
+	{
+		report("Config file not found: " + pathToDisplay(configPath) + ". Hints are disabled.");
+		return;
+	}
+
+	enum class Section { None, SouthOps, AllRwys, Unknown };
+
+	std::string line;
+	Section section = Section::None;
+	bool seenSouthOps = false;
+	bool seenAllRwys = false;
+	bool isFirstLine = true;
+	size_t lineNo = 0;
+	size_t ignored = 0;
+	constexpr size_t maxReported = 5; // do not flood the message window on a badly broken file
+	constexpr size_t maxEntryLen = 8; // longest valid entry is an ICAO aircraft type (4) / operator (3) - anything else is garbage
+	static const std::regex validChars(R"(^[A-Za-z0-9]+$)");
+
+	auto ignoreLine = [&](const std::string& why, const std::string& content)
+		{
+			++ignored;
+			std::string shown = content.substr(0, 20) + (content.size() > 20 ? "..." : "");
+			std::string msg = std::format("eddft3.conf line {}: {} ('{}') - ignored.", lineNo, why, shown);
+			if (ignored <= maxReported) report(msg);
+			else eddft3::Logger::log("[config] " + msg);
+		};
+
+	while (std::getline(config, line))
+	{
+		++lineNo;
+		// strip UTF-8 BOM (added by some editors) and surrounding whitespace / CR
+		if (isFirstLine && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+		isFirstLine = false;
+		line.erase(line.find_last_not_of(" \t\r") + 1);
+		line.erase(0, line.find_first_not_of(" \t"));
+
+		if (line.empty()) continue;
+
+		if (line.starts_with("["))
+		{
+			if (line == "[SouthOps]") { section = Section::SouthOps; seenSouthOps = true; }
+			else if (line == "[AllRwys]") { section = Section::AllRwys; seenAllRwys = true; }
+			else
+			{
+				section = Section::Unknown;
+				ignoreLine("unknown section (expected [SouthOps] or [AllRwys], case-sensitive)", line);
+			}
+			continue;
+		}
+
+		if (section == Section::None) { ignoreLine("entry before any section", line); continue; }
+		if (section == Section::Unknown) continue; // already reported at the section header
+
+		// length check first: never run the regex on arbitrarily long lines
+		if (line.size() > maxEntryLen || !std::regex_match(line, validChars))
+		{
+			ignoreLine("invalid entry (only letters/digits, one entry per line)", line);
+			continue;
+		}
+
+		// callsigns / aircraft types from EuroScope are upper case -> normalise so lower case entries still match
+		// (regex above guarantees ASCII letters/digits only)
+		std::ranges::transform(line, line.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+		if (section == Section::SouthOps) this->southOps.insert(line);
+		else this->acftAllRwys.insert(line);
+	}
+
+	if (ignored > maxReported)
+		report(std::format("eddft3.conf: {} more ignored lines, see the eddft3 log.", ignored - maxReported));
+
+	std::string problems;
+	if (!seenSouthOps) problems += " Section [SouthOps] missing.";
+	else if (this->southOps.empty()) problems += " Section [SouthOps] has no entries.";
+	if (!seenAllRwys) problems += " Section [AllRwys] missing.";
+	else if (this->acftAllRwys.empty()) problems += " Section [AllRwys] has no entries.";
+
+	if (!problems.empty())
+	{
+		this->southOps.clear();
+		this->acftAllRwys.clear();
+		report("Config invalid (" + pathToDisplay(configPath) + "):" + problems + " Hints are disabled.");
+		return;
+	}
+
+	this->configValid = true;
+	report(std::format("Config loaded from {}: {} south operators, {} all-RWY aircraft types.",
+		pathToDisplay(configPath), this->southOps.size(), this->acftAllRwys.size()));
+}
+
 void eddft3::eddft3Plugin::OnGetTagItem(EuroScopePlugIn::CFlightPlan FlightPlan, EuroScopePlugIn::CRadarTarget RadarTarget, int ItemCode, int TagData, char sItemString[16], int* pColorCode, COLORREF* pRGB, double* pFontSize)
 {
 	if (!FlightPlan.IsValid() || !RadarTarget.IsValid())
@@ -150,10 +329,11 @@ void eddft3::eddft3Plugin::OnGetTagItem(EuroScopePlugIn::CFlightPlan FlightPlan,
 
 	if (ItemCode == eddft3::TAG_ITEM_DFT3_HINT)
 	{
-		*pColorCode = EuroScopePlugIn::TAG_COLOR_RGB_DEFINED;
-		double distance = FlightPlan.GetCorrelatedRadarTarget().GetPosition().GetPosition().DistanceTo(eddfPosition);
+		if (!this->configValid) return; // no (complete) eddft3.conf -> show nothing rather than wrong hints
 
-		if (FlightPlan.GetFlightPlanData().GetDestination() == std::string("EDDF") /*&& distance <= 80.0*/)
+		*pColorCode = EuroScopePlugIn::TAG_COLOR_RGB_DEFINED;
+
+		if (FlightPlan.GetFlightPlanData().GetDestination() == std::string("EDDF"))
 		{
 			std::string callsign(FlightPlan.GetCallsign());
 			std::string acftType(FlightPlan.GetFlightPlanData().GetAircraftFPType());
@@ -210,9 +390,31 @@ void eddft3::eddft3Plugin::OnFunctionCall(int FunctionId, const char* sItemStrin
 
 bool eddft3::eddft3Plugin::OnCompileCommand(const char* sCommandLine)
 {
+	// only user-typed input reaches the regex / string handling here (std::regex_error, bad_alloc), so only this
+	// callback is guarded - an exception escaping into EuroScope would close the whole program
+	try
+	{
+		return this->handleCompileCommand(sCommandLine);
+	}
+	catch (const std::exception& e)
+	{
+		eddft3::Logger::log(std::string("Exception while handling command: ") + e.what());
+		DisplayUserMessage("eddft3", "eddft3", (std::string("Command failed: ") + e.what()).c_str(), true, true, true, true, false);
+	}
+	catch (...)
+	{
+		eddft3::Logger::log("Unknown exception while handling command.");
+		DisplayUserMessage("eddft3", "eddft3", "Command failed.", true, true, true, true, false);
+	}
+	return true;
+}
+
+bool eddft3::eddft3Plugin::handleCompileCommand(const char* sCommandLine)
+{
 	std::string command(sCommandLine);
 
-	if (command.starts_with(".dft3"))
+	// only claim our own command (exact first token) - returning true stops EuroScope from passing the command to other plugins
+	if (command == ".dft3" || command.starts_with(".dft3 "))
 	{
 		std::vector<std::string> parameters;
 		auto commandSplit = command | std::ranges::views::split(' ');
@@ -236,6 +438,7 @@ bool eddft3::eddft3Plugin::OnCompileCommand(const char* sCommandLine)
 		{
 			if(parameters.size() < 3)
 			{
+				DisplayUserMessage("eddft3", "eddft3", "Usage: .dft3 rgb (ok | warn | caution) RRR:GGG:BBB", true, true, true, true, false);
 				eddft3::Logger::log("Insufficient parameters for RGB command. Command was: " + command);
 				return true;
 			}
@@ -247,12 +450,14 @@ bool eddft3::eddft3Plugin::OnCompileCommand(const char* sCommandLine)
 
 			if (rgbMode != "ok" && rgbMode != "warn" && rgbMode != "caution")
 			{
+				DisplayUserMessage("eddft3", "eddft3", ("Invalid RGB mode '" + rgbMode + "'. Expected ok, warn or caution.").c_str(), true, true, true, true, false);
 				eddft3::Logger::log("Invalid RGB mode. Expected 'ok', 'warn', or 'caution'. Current value: " + rgbMode);
 				return true;
 			}
 
 			if (!std::regex_match(rgbValue, rgbPattern))
 			{
+				DisplayUserMessage("eddft3", "eddft3", ("Invalid RGB value '" + rgbValue + "'. Expected RRR:GGG:BBB (e.g. 255:000:000 for red).").c_str(), true, true, true, true, false);
 				eddft3::Logger::log("Invalid RGB command format. Expected format: .dft3 rgb R:G:B (e.g. .dft3 rgb 255:000:000 for red). Current value: " + rgbValue);
 				return true;
 			}
@@ -260,7 +465,8 @@ bool eddft3::eddft3Plugin::OnCompileCommand(const char* sCommandLine)
 			auto colorParts = rgbValue | std::ranges::views::split(':');
 
 			int idx = 0;
-			color tmpColor;
+			color tmpColor{ 0, 0, 0 };
+			bool outOfRange = false;
 
 			for (auto part : colorParts)
 			{
@@ -276,8 +482,16 @@ bool eddft3::eddft3Plugin::OnCompileCommand(const char* sCommandLine)
 					if (idx == 1) tmpColor.g = (uint8_t)value;
 					if (idx == 2) tmpColor.b = (uint8_t)value;
 				}
+				else outOfRange = true;
 
 				idx++;
+			}
+
+			if (outOfRange)
+			{
+				DisplayUserMessage("eddft3", "eddft3", ("Invalid RGB value '" + rgbValue + "'. Each channel must be between 000 and 255.").c_str(), true, true, true, true, false);
+				eddft3::Logger::log("RGB channel out of range (0-255). Current value: " + rgbValue);
+				return true;
 			}
 
 			std::string formattedColor = std::format("{:03}.{:03}.{:03}", tmpColor.r, tmpColor.g, tmpColor.b);
@@ -302,6 +516,8 @@ bool eddft3::eddft3Plugin::OnCompileCommand(const char* sCommandLine)
 				this->SaveDataToSettings("cautionColor", "south RWY caution color", formattedColor.c_str());
 			}
 
+			DisplayUserMessage("eddft3", "eddft3", (rgbMode + " color set to " + formattedColor).c_str(), true, true, true, true, false);
+
 			return true;
 		}
 		
@@ -316,8 +532,32 @@ bool eddft3::eddft3Plugin::OnCompileCommand(const char* sCommandLine)
 
 			return true;
 		}
-		
-		DisplayUserMessage("eddft3", "eddft3", ("Unkown command: " + command).c_str(), true, true, true, true, false);
+
+		if (std::find(parameters.begin(), parameters.end(), "lists") != parameters.end())
+		{
+			std::string list;
+
+			DisplayUserMessage("eddft3", "eddft3", "Displaying lists...", true, true, true, true, false);
+
+			for (const auto& el : this->southOps)
+			{
+				if (!list.empty()) list += ", ";
+				list += el;
+			}
+			DisplayUserMessage("eddft3", "eddft3", ("South Ops List (" + std::to_string(this->southOps.size()) + "): " + list).c_str(), true, true, true, true, false);
+
+			list.clear();
+			for (const auto& el : this->acftAllRwys)
+			{
+				if (!list.empty()) list += ", ";
+				list += el;
+			}
+			DisplayUserMessage("eddft3", "eddft3", ("All RWY List (" + std::to_string(this->acftAllRwys.size()) + "): " + list).c_str(), true, true, true, true, false);
+
+			return true;
+		}
+
+		DisplayUserMessage("eddft3", "eddft3", ("Unknown command: " + command).c_str(), true, true, true, true, false);
 		eddft3::Logger::log("Unknown command parameter. Command was: " + command);
 		return true;
 	}
