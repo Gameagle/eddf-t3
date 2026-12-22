@@ -123,7 +123,6 @@ jobs:
           # Save release body to a file
           echo "$releaseBody" > release_body.txt
 
-    # BEIBEHALTEN: Deine gewünschte Logik zum Löschen alter Pre-Releases
     - name: Delete old pre-releases
       shell: bash
       env:
