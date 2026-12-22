@@ -73,11 +73,12 @@ jobs:
         if-no-files-found: error
         retention-days: 14
 
-    - name: Create zip file (DLL only)
+    - name: Create zip file (DLL + eddft3.conf)
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path output
-        Compress-Archive -Path build\Release\eddft3.dll -DestinationPath output/plugin.zip
+        # eddft3.conf is required at runtime (no built-in defaults) and must sit next to the DLL
+        Compress-Archive -Path build\Release\eddft3.dll, eddft3.conf -DestinationPath output/plugin.zip
           
     - name: Extract and Compare Versions
       id: changelog_version
